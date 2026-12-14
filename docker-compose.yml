@@ -1,5 +1,5 @@
 # Data Lakehouse 101: the "real stack" for Part 2 of iceberg_lab.ipynb
-#   MinIO  = local S3               console: http://localhost:9001 (admin / password)
+#   RustFS = local S3 (MinIO stand-in)              console: http://localhost:9001 (admin / password)
 #   Nessie = Iceberg REST catalog   API:     http://localhost:19120
 #   Trino  = SQL engine             UI:      http://localhost:8080 (any username)
 #
@@ -8,29 +8,38 @@
 
 services:
   minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    # MinIO stopped publishing free Docker images in 2025, so this is RustFS:
+    # an open source, S3-compatible server that is a drop-in for MinIO here.
+    image: rustfs/rustfs:1.0.7
     container_name: minio
-    command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: admin
-      MINIO_ROOT_PASSWORD: password
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_ACCESS_KEY: admin
+      RUSTFS_SECRET_KEY: password
     ports:
       - "9000:9000"   # S3 API
       - "9001:9001"   # web console
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
       interval: 5s
       retries: 20
 
   # One-shot helper: creates the "warehouse" bucket, then exits
   minio-setup:
-    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+    image: amazon/aws-cli:2.43.7
     depends_on:
       minio:
         condition: service_healthy
+    environment:
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      AWS_DEFAULT_REGION: us-east-1
     entrypoint: >
-      /bin/sh -c "mc alias set lab http://minio:9000 admin password &&
-                  mc mb --ignore-existing lab/warehouse && echo bucket ready"
+      /bin/sh -c "aws --endpoint-url http://minio:9000 s3 mb s3://warehouse 2>/dev/null;
+                  aws --endpoint-url http://minio:9000 s3 ls && echo bucket ready"
 
   nessie:
     image: ghcr.io/projectnessie/nessie:0.110.1
