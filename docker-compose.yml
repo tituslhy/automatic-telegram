@@ -1,7 +1,8 @@
-# Data Lakehouse 101: the "real stack" for Part 2 of iceberg_lab.ipynb
+# Data Lakehouse 101 + Spark 101: the "real stack" for Part 2 of iceberg_lab.ipynb and for spark_lab.ipynb
 #   RustFS = local S3 (MinIO stand-in)              console: http://localhost:9001 (admin / password)
 #   Nessie = Iceberg REST catalog   API:     http://localhost:19120
 #   Trino  = SQL engine             UI:      http://localhost:8080 (any username)
+#   Spark  = Spark Connect server   UI:      http://localhost:4040   (spark_lab.ipynb connects on port 15002)
 #
 # Start:  docker compose up -d        Stop and wipe everything:  docker compose down -v
 # Lab-only setup: in-memory catalog, fixed passwords, no TLS. Never copy this to anything real.
@@ -73,6 +74,62 @@ services:
         target: /etc/trino/catalog/iceberg.properties
       - source: trino_iceberg_etl
         target: /etc/trino/catalog/etl.properties
+
+  # Spark 4.1 as a "Spark Connect" server: the notebook on your Mac is a thin
+  # client (no Java needed there) and all the real work happens in here.
+  # local[4] = one JVM that is both driver and executor, with 4 task slots.
+  # First start downloads the Iceberg jars (about 100 MB) into the ivy volume.
+  spark:
+    image: apache/spark:4.1.4-java21-python3
+    container_name: spark
+    depends_on:
+      - nessie
+    ports:
+      - "15002:15002"   # Spark Connect (the notebook talks to this)
+      - "4040:4040"     # Spark UI: jobs, stages, tasks
+    environment:
+      SPARK_NO_DAEMONIZE: "true"
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+    volumes:
+      - spark-ivy:/home/spark/.ivy2
+    user: root
+    command:
+      - /opt/spark/sbin/start-connect-server.sh
+      - --master
+      - local[4]
+      - --driver-memory
+      - 3g
+      - --packages
+      - org.apache.iceberg:iceberg-spark-runtime-4.1_2.13:1.12.0,org.apache.iceberg:iceberg-aws-bundle:1.12.0
+      - --conf
+      - spark.jars.ivy=/home/spark/.ivy2
+      - --conf
+      - spark.sql.shuffle.partitions=8
+      - --conf
+      - spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+      # Spark catalog "nessie" = Nessie's main branch (the same one Trino calls "iceberg")
+      - --conf
+      - spark.sql.catalog.nessie=org.apache.iceberg.spark.SparkCatalog
+      - --conf
+      - spark.sql.catalog.nessie.type=rest
+      - --conf
+      - spark.sql.catalog.nessie.uri=http://nessie:19120/iceberg/main
+
+  # Tiny relay so Spark can reach storage at "localhost:9000". Why: Nessie tells
+  # every client "your files live at http://localhost:9000", which is right for
+  # the notebook on your Mac but wrong inside the Spark container. This relay
+  # shares Spark's network and forwards localhost:9000 to the minio service.
+  spark-s3-relay:
+    image: alpine/socat:1.8.0.3
+    network_mode: "service:spark"
+    depends_on:
+      - spark
+    command: ["TCP-LISTEN:9000,fork,reuseaddr", "TCP:minio:9000"]
+
+volumes:
+  spark-ivy:
 
 configs:
   # Trino catalog "iceberg" = Nessie's main branch, data in MinIO
